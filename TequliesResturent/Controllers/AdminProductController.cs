@@ -1,13 +1,14 @@
 ﻿using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc;
-using Microsoft.AspNetCore.Mvc.Rendering;
 using Microsoft.EntityFrameworkCore;
 using TequliesResturent.Data;
 using TequliesResturent.Models;
-
+using TequliesResturent.DTOs.ProductDTOs;
 namespace TequliesResturent.Controllers
 {
-    public class AdminProductController : Controller
+    [ApiController]
+    [Route("api/[controller]")]
+    public class AdminProductController : ControllerBase
     {
         private Repository<Product> products;
         private Repository<Ingredient> ingredients;
@@ -22,58 +23,111 @@ namespace TequliesResturent.Controllers
             _webHostEnvironment = webHostEnvironment;
         }
 
-        public async Task<IActionResult> Index()
+        // GET: api/AdminProduct
+        [HttpGet]
+        public async Task<ActionResult<IEnumerable<ProductDto>>> GetAllProducts()
         {
-            return View(await products.GetAllAsync());
+            try
+            {
+                var allProducts = await products.GetAllAsync();
+                var productDtos = allProducts.Select(p => new ProductDto
+                {
+                    ProductId = p.ProductId,
+                    Name = p.Name,
+                    Description = p.Description,
+                    Price = p.Price,
+                    Stock = p.Stock,
+                    ImageUrl = p.ImageUrl,
+                    CategoryId = p.CategoryId,
+                    CategoryName = p.Category?.Name ?? "Unknown"
+                }).ToList();
+
+                return Ok(productDtos);
+            }
+            catch (Exception ex)
+            {
+                return StatusCode(500, new { message = $"Error retrieving products: {ex.GetBaseException().Message}" });
+            }
         }
 
-        [HttpGet]
-        public async Task<IActionResult> AddEdit(int id)
+        // GET: api/AdminProduct/{id}
+        [HttpGet("{id}")]
+        public async Task<ActionResult<ProductDetailDto>> GetProduct(int id)
         {
-            ViewBag.Ingredients = await ingredients.GetAllAsync();
-            ViewBag.Categories = await categories.GetAllAsync();
-            if (id == 0)
+            try
             {
-                ViewBag.Operation = "Add";
-                return View(new Product());
-            }
-            else
-            {
-                Product product = await products.GetByIdAsync(id, new QueryOptions<Product>
+                var product = await products.GetByIdAsync(id, new QueryOptions<Product>
                 {
                     Includes = "ProductIngredients.Ingredient, Category"
                 });
-                ViewBag.Operation = "Edit";
-                return View(product);
+
+                if (product == null)
+                {
+                    return NotFound(new { message = $"Product with ID {id} not found." });
+                }
+
+                var productDetailDto = new ProductDetailDto
+                {
+                    ProductId = product.ProductId,
+                    Name = product.Name,
+                    Description = product.Description,
+                    Price = product.Price,
+                    Stock = product.Stock,
+                    ImageUrl = product.ImageUrl,
+                    CategoryId = product.CategoryId,
+                    CategoryName = product.Category?.Name ?? "Unknown",
+                    Ingredients = product.ProductIngredients?.Select(pi => new IngredientDto
+                    {
+                        IngredientId = pi.Ingredient.IngredientId,
+                        Name = pi.Ingredient.Name,
+                        Description = pi.Ingredient.Description
+                    }).ToList() ?? new List<IngredientDto>()
+                };
+
+                return Ok(productDetailDto);
+            }
+            catch (Exception ex)
+            {
+                return StatusCode(500, new { message = $"Error retrieving product: {ex.GetBaseException().Message}" });
             }
         }
 
+        // POST: api/AdminProduct
         [HttpPost]
-        public async Task<IActionResult> AddEdit(Product product, int[] ingredientIds, int catId)
+        public async Task<ActionResult<ProductDetailDto>> CreateProduct([FromForm] ProductCreateRequest request)
         {
-            ViewBag.Ingredients = await ingredients.GetAllAsync();
-            ViewBag.Categories = await categories.GetAllAsync();
-
-            // Validate that the category exists
-            if (catId <= 0)
+            try
             {
-                ModelState.AddModelError("", "Please select a category.");
-                ViewBag.Operation = product.ProductId == 0 ? "Add" : "Edit";
-                return View(product);
-            }
+                // Validate category
+                if (request.CategoryId <= 0)
+                {
+                    return BadRequest(new { message = "Please provide a valid category ID." });
+                }
 
-            var categoryExists = await categories.GetByIdAsync(catId, new QueryOptions<Category>());
-            if (categoryExists == null)
-            {
-                ModelState.AddModelError("", "Selected category does not exist.");
-                ViewBag.Operation = product.ProductId == 0 ? "Add" : "Edit";
-                return View(product);
-            }
+                var categoryExists = await categories.GetByIdAsync(request.CategoryId, new QueryOptions<Category>());
+                if (categoryExists == null)
+                {
+                    return BadRequest(new { message = "Selected category does not exist." });
+                }
 
-            if (ModelState.IsValid)
-            {
+                // Validate model
+                if (!ModelState.IsValid)
+                {
+                    return BadRequest(ModelState);
+                }
+
+                var product = new Product
+                {
+                    Name = request.Name,
+                    Description = request.Description,
+                    Price = request.Price,
+                    Stock = request.Stock,
+                    CategoryId = request.CategoryId,
+                    ProductIngredients = new List<ProductIngredient>()
+                };
+
                 // Handle file upload
-                if (product.ImageFile != null)
+                if (request.ImageFile != null)
                 {
                     string uploadsFolder = Path.Combine(_webHostEnvironment.WebRootPath, "images");
 
@@ -83,129 +137,205 @@ namespace TequliesResturent.Controllers
                         Directory.CreateDirectory(uploadsFolder);
                     }
 
-                    string uniqueFileName = Guid.NewGuid().ToString() + "_" + product.ImageFile.FileName;
+                    string uniqueFileName = Guid.NewGuid().ToString() + "_" + request.ImageFile.FileName;
                     string filePath = Path.Combine(uploadsFolder, uniqueFileName);
 
                     using (var fileStream = new FileStream(filePath, FileMode.Create))
                     {
-                        await product.ImageFile.CopyToAsync(fileStream);
+                        await request.ImageFile.CopyToAsync(fileStream);
                     }
 
-                    // Store the relative path with /images/ prefix for consistency
                     product.ImageUrl = "/images/" + uniqueFileName;
                 }
-                else if (product.ProductId > 0)
+
+                // Add ingredients to the product
+                if (request.IngredientIds != null && request.IngredientIds.Length > 0)
                 {
-                    // For editing, keep the existing image URL if no new image is uploaded
-                    var existingProduct = await products.GetByIdAsync(product.ProductId, new QueryOptions<Product>());
-                    if (existingProduct != null)
+                    foreach (int ingredientId in request.IngredientIds)
                     {
-                        product.ImageUrl = existingProduct.ImageUrl;
-                    }
-                }
-
-                if (product.ProductId == 0)
-                {
-                    // Adding new product
-                    product.CategoryId = catId;
-
-                    // Initialize ProductIngredients collection if null
-                    if (product.ProductIngredients == null)
-                    {
-                        product.ProductIngredients = new List<ProductIngredient>();
-                    }
-
-                    // Add ingredients to the product
-                    if (ingredientIds != null && ingredientIds.Length > 0)
-                    {
-                        foreach (int id in ingredientIds)
+                        // Verify ingredient exists
+                        var ingredientExists = await ingredients.GetByIdAsync(ingredientId, new QueryOptions<Ingredient>());
+                        if (ingredientExists != null)
                         {
-                            // Verify ingredient exists
-                            var ingredientExists = await ingredients.GetByIdAsync(id, new QueryOptions<Ingredient>());
-                            if (ingredientExists != null)
+                            product.ProductIngredients.Add(new ProductIngredient
                             {
-                                product.ProductIngredients.Add(new ProductIngredient
-                                {
-                                    IngredientId = id,
-                                    ProductId = 0 // Will be set automatically when product is saved
-                                });
-                            }
+                                IngredientId = ingredientId,
+                                ProductId = 0 // Will be set automatically when product is saved
+                            });
                         }
                     }
-
-                    try
-                    {
-                        await products.AddAsync(product);
-                        return RedirectToAction("Index", "AdminProduct");
-                    }
-                    catch (Exception ex)
-                    {
-                        ModelState.AddModelError("", $"Error adding product: {ex.GetBaseException().Message}");
-                        ViewBag.Operation = "Add";
-                        return View(product);
-                    }
                 }
-                else
+
+                await products.AddAsync(product);
+
+                // Return the created product as DTO with its relationships
+                var createdProduct = await products.GetByIdAsync(product.ProductId, new QueryOptions<Product>
                 {
-                    // Editing existing product
-                    var existingProduct = await products.GetByIdAsync(product.ProductId, new QueryOptions<Product> { Includes = "ProductIngredients" });
+                    Includes = "ProductIngredients.Ingredient, Category"
+                });
 
-                    if (existingProduct == null)
+                var productDetailDto = new ProductDetailDto
+                {
+                    ProductId = createdProduct.ProductId,
+                    Name = createdProduct.Name,
+                    Description = createdProduct.Description,
+                    Price = createdProduct.Price,
+                    Stock = createdProduct.Stock,
+                    ImageUrl = createdProduct.ImageUrl,
+                    CategoryId = createdProduct.CategoryId,
+                    CategoryName = createdProduct.Category?.Name ?? "Unknown",
+                    Ingredients = createdProduct.ProductIngredients?.Select(pi => new IngredientDto
                     {
-                        ModelState.AddModelError("", "Product not found.");
-                        return View(product);
-                    }
+                        IngredientId = pi.Ingredient.IngredientId,
+                        Name = pi.Ingredient.Name,
+                        Description = pi.Ingredient.Description
+                    }).ToList() ?? new List<IngredientDto>()
+                };
 
-                    // Update product properties
-                    existingProduct.Name = product.Name;
-                    existingProduct.Description = product.Description;
-                    existingProduct.Price = product.Price;
-                    existingProduct.Stock = product.Stock;
-                    existingProduct.CategoryId = catId;
-
-                    // Only update image if a new one was uploaded
-                    if (!string.IsNullOrEmpty(product.ImageUrl))
-                    {
-                        existingProduct.ImageUrl = product.ImageUrl;
-                    }
-
-                    // Update product ingredients
-                    existingProduct.ProductIngredients?.Clear();
-                    if (ingredientIds != null && ingredientIds.Length > 0)
-                    {
-                        foreach (int id in ingredientIds)
-                        {
-                            existingProduct.ProductIngredients?.Add(new ProductIngredient { IngredientId = id, ProductId = product.ProductId });
-                        }
-                    }
-
-                    try
-                    {
-                        await products.UpdateAsync(existingProduct);
-                    }
-                    catch (Exception ex)
-                    {
-                        ModelState.AddModelError("", $"Error: {ex.GetBaseException().Message}");
-                        return View(product);
-                    }
-
-                    return RedirectToAction("Index", "AdminProduct");
-                }
+                return CreatedAtAction(nameof(GetProduct), new { id = product.ProductId }, productDetailDto);
             }
-
-            // If we got this far, something failed, redisplay form
-            ViewBag.Operation = product.ProductId == 0 ? "Add" : "Edit";
-            return View(product);
+            catch (Exception ex)
+            {
+                return StatusCode(500, new { message = $"Error creating product: {ex.GetBaseException().Message}" });
+            }
         }
 
-        [HttpPost]
-        public async Task<IActionResult> Delete(int id)
+        // PUT: api/AdminProduct/{id}
+        [HttpPut("{id}")]
+        public async Task<ActionResult<ProductDetailDto>> UpdateProduct(int id, [FromForm] ProductUpdateRequest request)
+        {
+            try
+            {
+                var existingProduct = await products.GetByIdAsync(id, new QueryOptions<Product> { Includes = "ProductIngredients" });
+
+                if (existingProduct == null)
+                {
+                    return NotFound(new { message = $"Product with ID {id} not found." });
+                }
+
+                // Validate category if provided
+                if (request.CategoryId <= 0)
+                {
+                    return BadRequest(new { message = "Please provide a valid category ID." });
+                }
+
+                var categoryExists = await categories.GetByIdAsync(request.CategoryId, new QueryOptions<Category>());
+                if (categoryExists == null)
+                {
+                    return BadRequest(new { message = "Selected category does not exist." });
+                }
+
+                if (!ModelState.IsValid)
+                {
+                    return BadRequest(ModelState);
+                }
+
+                // Update product properties
+                existingProduct.Name = request.Name;
+                existingProduct.Description = request.Description;
+                existingProduct.Price = request.Price;
+                existingProduct.Stock = request.Stock;
+                existingProduct.CategoryId = request.CategoryId;
+
+                // Handle file upload
+                if (request.ImageFile != null)
+                {
+                    // Delete old image if it exists
+                    if (!string.IsNullOrEmpty(existingProduct.ImageUrl))
+                    {
+                        string oldImagePath = Path.Combine(_webHostEnvironment.WebRootPath, existingProduct.ImageUrl.TrimStart('/'));
+                        if (System.IO.File.Exists(oldImagePath))
+                        {
+                            System.IO.File.Delete(oldImagePath);
+                        }
+                    }
+
+                    string uploadsFolder = Path.Combine(_webHostEnvironment.WebRootPath, "images");
+
+                    // Create directory if it doesn't exist
+                    if (!Directory.Exists(uploadsFolder))
+                    {
+                        Directory.CreateDirectory(uploadsFolder);
+                    }
+
+                    string uniqueFileName = Guid.NewGuid().ToString() + "_" + request.ImageFile.FileName;
+                    string filePath = Path.Combine(uploadsFolder, uniqueFileName);
+
+                    using (var fileStream = new FileStream(filePath, FileMode.Create))
+                    {
+                        await request.ImageFile.CopyToAsync(fileStream);
+                    }
+
+                    existingProduct.ImageUrl = "/images/" + uniqueFileName;
+                }
+
+                // Update product ingredients
+                existingProduct.ProductIngredients?.Clear();
+                if (request.IngredientIds != null && request.IngredientIds.Length > 0)
+                {
+                    foreach (int ingredientId in request.IngredientIds)
+                    {
+                        var ingredientExists = await ingredients.GetByIdAsync(ingredientId, new QueryOptions<Ingredient>());
+                        if (ingredientExists != null)
+                        {
+                            existingProduct.ProductIngredients?.Add(new ProductIngredient
+                            {
+                                IngredientId = ingredientId,
+                                ProductId = id
+                            });
+                        }
+                    }
+                }
+
+                await products.UpdateAsync(existingProduct);
+
+                // Return updated product as DTO with relationships
+                var updatedProduct = await products.GetByIdAsync(id, new QueryOptions<Product>
+                {
+                    Includes = "ProductIngredients.Ingredient, Category"
+                });
+
+                var productDetailDto = new ProductDetailDto
+                {
+                    ProductId = updatedProduct.ProductId,
+                    Name = updatedProduct.Name,
+                    Description = updatedProduct.Description,
+                    Price = updatedProduct.Price,
+                    Stock = updatedProduct.Stock,
+                    ImageUrl = updatedProduct.ImageUrl,
+                    CategoryId = updatedProduct.CategoryId,
+                    CategoryName = updatedProduct.Category?.Name ?? "Unknown",
+                    Ingredients = updatedProduct.ProductIngredients?.Select(pi => new IngredientDto
+                    {
+                        IngredientId = pi.Ingredient.IngredientId,
+                        Name = pi.Ingredient.Name,
+                        Description = pi.Ingredient.Description
+                    }).ToList() ?? new List<IngredientDto>()
+                };
+
+                return Ok(productDetailDto);
+            }
+            catch (Exception ex)
+            {
+                return StatusCode(500, new { message = $"Error updating product: {ex.GetBaseException().Message}" });
+            }
+        }
+
+        // DELETE: api/AdminProduct/{id}
+        [HttpDelete("{id}")]
+        public async Task<ActionResult> DeleteProduct(int id)
         {
             try
             {
                 // Get the product to delete the image file as well
                 var product = await products.GetByIdAsync(id, new QueryOptions<Product>());
-                if (product != null && !string.IsNullOrEmpty(product.ImageUrl))
+                if (product == null)
+                {
+                    return NotFound(new { message = $"Product with ID {id} not found." });
+                }
+
+                // Delete associated image file
+                if (!string.IsNullOrEmpty(product.ImageUrl))
                 {
                     string imagePath = Path.Combine(_webHostEnvironment.WebRootPath, product.ImageUrl.TrimStart('/'));
                     if (System.IO.File.Exists(imagePath))
@@ -215,33 +345,61 @@ namespace TequliesResturent.Controllers
                 }
 
                 await products.DeleteAsync(id);
-                return RedirectToAction("Index", "AdminProduct");
+                return Ok(new { message = $"Product with ID {id} has been deleted successfully." });
             }
-            catch
+            catch (Exception ex)
             {
-                TempData["Error"] = "Product could not be deleted.";
-                return RedirectToAction("Index", "AdminProduct");
+                return StatusCode(500, new { message = $"Product could not be deleted: {ex.GetBaseException().Message}" });
             }
         }
 
-        // Diagnostic action to check categories
-        [HttpGet]
-        public async Task<IActionResult> CheckCategories()
+        // GET: api/AdminProduct/categories
+        [HttpGet("categories")]
+        public async Task<ActionResult<IEnumerable<CategoryDto>>> GetCategories()
         {
-            var allCategories = await categories.GetAllAsync();
-            var categoryInfo = allCategories.Select(c => new { c.CategoryId, c.Name }).ToList();
-
-            return Json(new
+            try
             {
-                message = "Categories in database:",
-                categories = categoryInfo,
-                count = categoryInfo.Count
-            });
+                var allCategories = await categories.GetAllAsync();
+                var categoryDtos = allCategories.Select(c => new CategoryDto
+                {
+                    CategoryId = c.CategoryId,
+                    Name = c.Name,
+                    Description = c.Description
+                }).ToList();
+
+                return Ok(categoryDtos);
+            }
+            catch (Exception ex)
+            {
+                return StatusCode(500, new { message = $"Error retrieving categories: {ex.GetBaseException().Message}" });
+            }
         }
 
-        // Action to fix existing image URLs
-        [HttpGet]
-        public async Task<IActionResult> FixImageUrls()
+        // GET: api/AdminProduct/ingredients
+        [HttpGet("ingredients")]
+        public async Task<ActionResult<IEnumerable<IngredientDto>>> GetIngredients()
+        {
+            try
+            {
+                var allIngredients = await ingredients.GetAllAsync();
+                var ingredientDtos = allIngredients.Select(i => new IngredientDto
+                {
+                    IngredientId = i.IngredientId,
+                    Name = i.Name,
+                    Description = i.Description
+                }).ToList();
+
+                return Ok(ingredientDtos);
+            }
+            catch (Exception ex)
+            {
+                return StatusCode(500, new { message = $"Error retrieving ingredients: {ex.GetBaseException().Message}" });
+            }
+        }
+
+        // POST: api/AdminProduct/fix-image-urls
+        [HttpPost("fix-image-urls")]
+        public async Task<ActionResult> FixImageUrls()
         {
             try
             {
@@ -269,14 +427,15 @@ namespace TequliesResturent.Controllers
                     }
                 }
 
-                TempData["Success"] = $"Successfully fixed {fixedCount} image URLs!";
-                return RedirectToAction("Index");
+                return Ok(new { message = $"Successfully fixed {fixedCount} image URLs!", fixedCount = fixedCount });
             }
             catch (Exception ex)
             {
-                TempData["Error"] = $"Error fixing image URLs: {ex.Message}";
-                return RedirectToAction("Index");
+                return StatusCode(500, new { message = $"Error fixing image URLs: {ex.Message}" });
             }
         }
     }
+
+ 
+   
 }
